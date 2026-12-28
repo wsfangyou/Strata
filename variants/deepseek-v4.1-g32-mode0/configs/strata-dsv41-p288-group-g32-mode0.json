@@ -1,0 +1,42 @@
+{
+  "exe": "E:\\Strata\\dsv41-tuned\\strata-dsv41-grp2.exe",
+  "args": [
+    "--model",
+    "E:\\Deepseek\\Deepseek-V4.1-1214-Pruned-288\\DeepSeek-V4.1-Flash-1214-GSQ-RCO-Q2_K-Fast-00001-of-00007.gguf",
+    "--max-context",
+    "131072",
+    "--eos",
+    "1",
+    "--gpus",
+    "0,1",
+    "--mmproj",
+    "E:\\Deepseek\\Deepseek-V4.1-1214\\mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+    "--vision-mode",
+    "cpu",
+    "--experts",
+    "3",
+    "--verbose"
+  ],
+  "dsv41_expert_profile": "E:\\Strata-data\\packs\\deepseek-v4.1-flash-q2k-fast\\expert-profile-p288.bin",
+  "dsv41_dspark": "E:\\Deepseek\\Deepseek-V4.1-1214\\DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+  "env": {
+    "DS4_SPLIT": "32,8",
+    "DS4_PROMPT_CPU_ROWS": "0",
+    "DS4_PROMPT_CPU_LOG": "0",
+    "DS4_PROMPT_CPU_GPUS": "",
+    "DS4_PROMPT_GROUP_TOKENS": "32",
+    "DS4_PROMPT_GROUP_MODE": "0"
+  },
+  "cwd": "E:\\Strata\\terminal",
+  "tokenizer": "E:\\Strata-data\\packs\\deepseek-v4.1-flash-q2k-fast\\tokenizer",
+  "model_name": "deepseek-v4.1-flash-p288",
+  "arch": "deepseek41",
+  "log": "E:\\Strata\\terminal\\strata-dsv41-p288-group.log",
+  "lib_dirs": [],
+  "port": 8081,
+  "drafting": "dspark",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0
+  }
+}

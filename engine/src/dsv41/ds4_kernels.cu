@@ -577,6 +577,83 @@ __global__ void __launch_bounds__(512) route_kernel(const float* __restrict__ lo
     }
 }
 
+// Experimental prompt-only router: tokens are split into groups of gs contiguous rows; each group chooses one
+// shared set of k experts from the sum of the tokens' biased gate scores.  Each token keeps its own unbiased gate
+// weight over the shared set (normalised to route_scale), so the experiment changes which experts are loaded per
+// prompt chunk without changing the rest of the layer.
+__global__ void __launch_bounds__(512) route_group_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
+                                                          int n, int k, int T, int gs, int mode, float route_scale,
+                                                          int* idx, float* w) {
+    __shared__ float bs[1024];
+    __shared__ float bv[32];
+    __shared__ int bi[32];
+    __shared__ int pick[16];
+    const int g0 = blockIdx.x * gs;
+    const int g1 = min(T, g0 + gs);
+    const int ng = g1 - g0;
+    const int tid = threadIdx.x;
+    if (mode == 2) {
+        // the middle token's ordinary biased top-k is the group's shared set
+        const int anchor = g0 + (ng >> 1);
+        for (int i = tid; i < n; i += blockDim.x) {
+            const float l = logits[(size_t) anchor * 1024 + i];
+            const float sp = l > 20.0f ? l : log1pf(expf(l));
+            bs[i] = sqrtf(sp) + bias[i];
+        }
+    } else {
+        for (int i = tid; i < n; i += blockDim.x) {
+            float sum = 0.0f;
+            for (int t = g0; t < g1; ++t) {
+                const float l = logits[(size_t) t * 1024 + i];
+                const float sp = l > 20.0f ? l : log1pf(expf(l));
+                sum += sqrtf(sp);
+            }
+            bs[i] = mode == 1 ? sum : sum + (float) ng * bias[i];
+        }
+    }
+    __syncthreads();
+    const int lane = tid & 31, wp = tid >> 5;
+    for (int r = 0; r < k; ++r) {
+        float best = -FLT_MAX;
+        int bix = 0x7fffffff;
+        for (int i = tid; i < n; i += blockDim.x)
+            if (bs[i] > best || (bs[i] == best && i < bix)) best = bs[i], bix = i;
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bix, o);
+            if (ov > best || (ov == best && oi < bix)) best = ov, bix = oi;
+        }
+        if (lane == 0) bv[wp] = best, bi[wp] = bix;
+        __syncthreads();
+        if (tid == 0) {
+            float b = -FLT_MAX;
+            int ix = 0x7fffffff;
+            for (int q = 0; q < (int) (blockDim.x >> 5); ++q)
+                if (bv[q] > b || (bv[q] == b && bi[q] < ix)) b = bv[q], ix = bi[q];
+            if (ix >= n) ix = route_fallback_pick(pick, r, n);
+            pick[r] = ix;
+            bs[ix] = -FLT_MAX;
+        }
+        __syncthreads();
+    }
+    for (int tt = tid; tt < ng; tt += blockDim.x) {
+        const int t = g0 + tt;
+        const float* row = logits + (size_t) t * 1024;
+        float scv[16];
+        float scsum = 0.0f;
+        for (int r = 0; r < k; ++r) {
+            const float l = row[pick[r]];
+            const float sp = l > 20.0f ? l : log1pf(expf(l));
+            scv[r] = sqrtf(sp);
+            scsum += scv[r];
+        }
+        for (int r = 0; r < k; ++r) {
+            idx[(size_t) t * kPicks + r] = pick[r];
+            w[(size_t) t * kPicks + r] = scsum > 0.0f ? scv[r] / scsum * route_scale : route_scale / (float) k;
+        }
+    }
+}
+
 __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restrict__ u, int n, float lim,
                               float* __restrict__ h) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2073,6 +2150,13 @@ __global__ void moe_combine_kernel(float* acc, const float* __restrict__ y, cons
     if (any) acc[(size_t) t * dim + e] = a;
 }
 
+__global__ void moe_add_rows_kernel(float* acc, const float* __restrict__ y, const int* __restrict__ tok, int n,
+                                    int dim) {
+    const int e = blockIdx.x * blockDim.x + threadIdx.x, i = blockIdx.y;
+    if (e >= dim || i >= n) return;
+    acc[(size_t) tok[i] * dim + e] += y[(size_t) i * dim + e];
+}
+
 int cdiv(int a, int b) { return (a + b - 1) / b; }
 
 }  // namespace
@@ -2398,6 +2482,15 @@ void moe_combine(float* acc, const float* y, const int* pos, const float* w, int
     }
 }
 
+void moe_add_rows(float* acc, const float* y, const int* tok, int n, int dim, cudaStream_t s) {
+#if !defined(STRATA_METAL)
+    if (n > 0 && dim > 0)
+        strata_ds4_launch(moe_add_rows_kernel, dim3(cdiv(dim, kThreads), n), kThreads, 0, s, acc, y, tok, n, dim);
+#else
+    (void) acc; (void) y; (void) tok; (void) n; (void) dim; (void) s;
+#endif
+}
+
 void gemv_f16(const uint16_t* W, const float* x, int n, int k, int T, float alpha, float* y, cudaStream_t s) {
     strata_ds4_launch(gemv_f16_kernel, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, alpha, y);
 }
@@ -2428,6 +2521,19 @@ void route(const float* logits, const float* bias, int n, int k, int T, float ro
 #endif
     strata_ds4_launch(route_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, idx, w, vl != nullptr ? bias_vl : nullptr,
                                    vl != nullptr ? *vl : none);
+}
+
+void route_group(const float* logits, const float* bias, int n, int k, int T, int gs, int mode, float route_scale,
+                 int* idx, float* w, cudaStream_t s) {
+#if defined(STRATA_METAL)
+    route(logits, bias, n, k, T, route_scale, idx, w, s);
+#else
+    if (T > 0 && gs > 1)
+        strata_ds4_launch(route_group_kernel, dim3(cdiv(T, gs)), 512, 0, s, logits, bias, n, k, T, gs, mode, route_scale,
+                          idx, w);
+    else
+        route(logits, bias, n, k, T, route_scale, idx, w, s);
+#endif
 }
 
 void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStream_t s) {

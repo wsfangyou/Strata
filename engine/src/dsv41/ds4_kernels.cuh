@@ -105,6 +105,10 @@ struct VlBits {
 };
 void route(const float* logits, const float* bias, int n, int k, int T, float route_scale, int* idx, float* w,
            cudaStream_t s, const float* bias_vl = nullptr, const VlBits* vl = nullptr);
+/// Experimental prompt grouping: every gs adjacent tokens share the k experts picked from the sum of their biased
+/// scores; each token still gets its own unbiased normalised gate weights over that shared set.
+void route_group(const float* logits, const float* bias, int n, int k, int T, int gs, int mode, float route_scale,
+                 int* idx, float* w, cudaStream_t s);
 
 /// h = silu(min(g, lim)) * clamp(u, -lim, lim)  (lim <= 0: no clamp); n values.
 void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStream_t s);
@@ -260,6 +264,8 @@ void moe_sort(const int* idx, int T, int k, const int* vs, int n_vs, int* bounds
 /// acc[t] += w[t][i] * y[pos[t][i] - r0] for each pick of t (in pick order) whose sorted row is in [r0, r1).
 void moe_combine(float* acc, const float* y, const int* pos, const float* w, int T, int k, int r0, int r1, int dim,
                  cudaStream_t s);
+/// acc[tok[i]] += y[i] for one already-weighted row i < n (used by the prompt flow's CPU-lane experts).
+void moe_add_rows(float* acc, const float* y, const int* tok, int n, int dim, cudaStream_t s);
 /// rows[t][0] = 1, the rest 0 (the first layer's pre-mix: stream 0).
 void init_pre(float* pre, int T, cudaStream_t s);
 

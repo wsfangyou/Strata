@@ -882,6 +882,13 @@ struct Chunk {
     int fl_yoco = -1, fl_cut_k = 0, fl_cut_r = 0;   // Run::yoco / cut_k / cut_r: what a layer's chunk streams for
     int bc_n = 0, bc_w = 0;                  // a batch's compacted bounds: bc_n regions of bc_w, by batch count
     int *bc_pin = nullptr, *bc_dev = nullptr;
+    // (DS4_PROMPT_CPU_ROWS) few-row host experts computed on the CPU lane during the flow: their weighted
+    // outputs, one row per token, from the CPU lane to acc on the compute stream
+    float *cpu_y_pin = nullptr, *cpu_y_dev = nullptr;
+    int *cpu_tok_pin = nullptr, *cpu_tok_dev = nullptr;
+    int cpu_cap = 0;                         // rows one cpu_experts() call takes (its scratch)
+    int cpu_out_cap = 0;                     // rows (unique tokens) a layer may offload
+    int cpu_n = 0;                           // experts the flow computed on the CPU lane in this run
     uint64_t n_batch = 0;
     double wait_ms = 0;                      // the compute waiting for a read
     // (DS4_PROF: where copy_ahead's time goes - the host staging copy, the DMA issues, the waits for a slot)
@@ -4463,6 +4470,13 @@ struct Model::Impl {
                 lay_chunk(c, chunk, c.own, part);
             }
             if (!halloc(c.bounds_pin, 2048, err)) return false;
+            c.cpu_cap = kSlots;
+            c.cpu_out_cap = 512;
+            if (!halloc(c.cpu_y_pin, (size_t) c.cpu_out_cap * (size_t) g.dim, err) ||
+                !halloc(c.cpu_tok_pin, (size_t) c.cpu_out_cap, err) ||
+                !dalloc(d, c.cpu_y_dev, (size_t) c.cpu_out_cap * (size_t) g.dim, err) ||
+                !dalloc(d, c.cpu_tok_dev, (size_t) c.cpu_out_cap, err))
+                return false;
             if (stride > 0) {   // DS4_RING_MB (400) of slots in kParts batches
                 const char* rm = std::getenv("DS4_RING_MB");
                 c.ring_stride = stride;
@@ -5098,7 +5112,7 @@ struct Model::Impl {
         c.it_spec += cand.size();
     }
     // (chunk k, layer il) routed (bounds b by virtual slot): the rest of its picks after its likely ones
-    void flow_rest(Chunk& c, int k, int il, const std::vector<int>& b) {
+    void flow_rest(Chunk& c, int k, int il, const std::vector<int>& b, const std::vector<char>* cpu_skip = nullptr) {
         const Layer& l = L[(size_t) il];
         const int mi = flow_mi(c, l);
         const int* vs = member(l, mi).vs_pin;
@@ -5108,7 +5122,9 @@ struct Model::Impl {
         }
         for (int e : l.host_list) {   // (index order: their virtual slots ascending)
             const int v = vs[e];
-            if (v >= l.pv_n + c.n_spec && b[(size_t) v + 1] > b[(size_t) v]) flow_push(c, l, mi, k, e, v);
+            if (v >= l.pv_n + c.n_spec && b[(size_t) v + 1] > b[(size_t) v] &&
+                !(cpu_skip != nullptr && (size_t) e < cpu_skip->size() && (*cpu_skip)[(size_t) e]))
+                flow_push(c, l, mi, k, e, v);
         }
     }
     // the next (chunk, layer) of the device after (k, il) in the run's order that streams experts (false: none) - a
@@ -5301,7 +5317,131 @@ struct Model::Impl {
             err = "the prompt path's expert stream is out of step (layer " + std::to_string(L0.il) + ")";
             return false;
         }
-        flow_rest(c, k, L0.il, b);
+        // (DS4_PROMPT_CPU_ROWS=N) the host experts this layer picked for at most N rows: the CPU lane computes them
+        // here instead of streaming them to the GPU.  Their input rows go to the host before the GPU work is queued;
+        // the CPU computes while the GPU streams the rest, and their weighted rows are added on the compute stream.
+        static const int cpu_rows = [] {
+            const char* v = std::getenv("DS4_PROMPT_CPU_ROWS");
+            return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+        }();
+        const int D = g.dim;
+        static const bool cpulog = [] { const char* v = std::getenv("DS4_PROMPT_CPU_LOG"); return v != nullptr && std::atoi(v) != 0; }();
+        static const std::string cpu_gpus = [] { const char* v = std::getenv("DS4_PROMPT_CPU_GPUS"); return v != nullptr ? std::string(v) : std::string(); }();
+        const bool cpu_on_dev = cpu_gpus.empty() ||
+            (std::string(",") + cpu_gpus + ",").find("," + std::to_string(d.id) + ",") != std::string::npos;
+        std::vector<char> cpu_skip;
+        std::vector<Ent> cpu_ents;
+        std::vector<int> cpu_uid, cpu_utok;
+        std::vector<float> cpu_w, cpu_xhost;
+        int cpu_slots = 0;
+        bool have_cpu = false;
+        std::function<void()> cpu_compute;
+        if (cpu_rows > 0 && cpu_on_dev && mi == 0 && L0.nm == 1 && T >= 2 && !L0.host_list.empty() &&
+            L0.lay.fmt == gg::kFmtMXFP4 && !gg::mx_experts(L0.lay)) {
+            std::vector<int> ri((size_t) T * kPicks);
+            std::vector<float> rw((size_t) T * kPicks);
+            CK(cudaMemcpyAsync(ri.data(), c.ridx, ri.size() * 4, cudaMemcpyDeviceToHost, s));
+            CK(cudaMemcpyAsync(rw.data(), c.rw, rw.size() * 4, cudaMemcpyDeviceToHost, s));
+            CK(cudaStreamSynchronize(s));
+            cpu_skip.assign((size_t) L0.n_exp, 0);
+            const int maxn = std::min(cpu_rows, kEntMax);
+            int want = 0;
+            for (int e : L0.host_list) {
+                const int v = L0.vs_pin[e];
+                if (v < L0.pv_n + c.n_spec) continue;   // (already queued as a likely one)
+                const int cnt = b[(size_t) v + 1] - b[(size_t) v];
+                if (cnt >= 1 && cnt <= maxn && want + cnt <= c.cpu_out_cap) {
+                    cpu_skip[(size_t) e] = 1;
+                    want += cnt;
+                }
+            }
+            if (want > 0) {
+                // (one entry an expert, its routed rows together: the weights are decoded once for all of them; the
+                // worker splits them into batches of at most c.cpu_cap scratch slots and accumulates into the pinned
+                // per-token rows while the main thread keeps queueing the GPU's reads and compute)
+                std::vector<int> tok_uid((size_t) T, -1);
+                std::vector<int> row_uid;
+                row_uid.reserve((size_t) want);
+                cpu_w.reserve((size_t) want);
+                int got = 0;
+                for (int e : L0.host_list) {
+                    if (!cpu_skip[(size_t) e]) continue;
+                    Ent en;
+                    en.e = e;
+                    en.slot0 = got;
+                    for (int t = 0; t < T; ++t) {
+                        for (int i = 0; i < L0.k_exp; ++i) {
+                            if (ri[(size_t) t * kPicks + i] != e) continue;
+                            int ui = tok_uid[(size_t) t];
+                            if (ui < 0) {
+                                ui = (int) cpu_utok.size();
+                                tok_uid[(size_t) t] = ui;
+                                cpu_utok.push_back(t);
+                            }
+                            if (en.n < kEntMax) en.tok[en.n] = ui;
+                            ++en.n;
+                            cpu_w.push_back(rw[(size_t) t * kPicks + i]);
+                            row_uid.push_back(ui);
+                            ++got;
+                        }
+                    }
+                    cpu_ents.push_back(en);
+                }
+                if (got == want && !cpu_utok.empty()) {
+                    cpu_slots = got;
+                    cpu_uid = row_uid;
+                    cpu_xhost.resize((size_t) cpu_utok.size() * (size_t) D);
+                    for (size_t ui = 0; ui < cpu_utok.size(); ++ui)
+                        CK(cudaMemcpyAsync(cpu_xhost.data() + ui * (size_t) D,
+                                           c.x + (size_t) cpu_utok[ui] * (size_t) D, (size_t) D * 4,
+                                           cudaMemcpyDeviceToHost, s));
+                    CK(cudaStreamSynchronize(s));
+                    std::fill(c.cpu_y_pin, c.cpu_y_pin + (size_t) cpu_utok.size() * (size_t) D, 0.0f);
+                    const int B = c.cpu_cap;
+                    cpu_compute = [this, &L0, &cpu_ents, &cpu_uid, &cpu_w, &cpu_xhost, &c, D, cpu_slots, B] {
+                        const double t0 = now_ms();
+                        size_t ei = 0;
+                        int b0 = 0;
+                        while (ei < cpu_ents.size()) {
+                            int nb = 0;
+                            std::vector<Ent> sub;
+                            while (ei < cpu_ents.size() && nb + cpu_ents[ei].n <= B) {
+                                Ent en = cpu_ents[ei];
+                                en.slot0 = nb;
+                                sub.push_back(en);
+                                nb += en.n;
+                                ++ei;
+                            }
+                            if (sub.empty()) break;   // (cannot happen: one entry fits c.cpu_cap)
+                            cpu_experts(L0, cpu_xhost.data(), sub, (size_t) D);
+                            int off = 0;
+                            for (const Ent& en : sub) {
+                                for (int j = 0; j < en.n; ++j) {
+                                    const int sl = b0 + off + j;
+                                    const int ui = cpu_uid[(size_t) sl];
+                                    const float w = cpu_w[(size_t) sl];
+                                    const float* y = c_yd.data() + (size_t) (off + j) * (size_t) D;
+                                    float* o = c.cpu_y_pin + (size_t) ui * (size_t) D;
+                                    for (int k = 0; k < D; ++k) o[k] += w * y[k];
+                                }
+                                off += en.n;
+                            }
+                            b0 += nb;
+                        }
+                        if (cpulog)
+                            std::fprintf(stderr, "ds4: prompt CPU lane layer %d: %d experts, %d rows in %.1f ms\n", L0.il,
+                                         (int) cpu_ents.size(), cpu_slots, now_ms() - t0);
+                    };
+                    have_cpu = true;
+                } else {
+                    cpu_skip.clear();   // (a fallback: stream every picked expert as before)
+                    cpu_ents.clear();
+                    cpu_utok.clear();
+                    cpu_w.clear();
+                }
+            }
+        }
+        flow_rest(c, k, L0.il, b, have_cpu ? &cpu_skip : nullptr);
         const size_t lb = c.spec_begin, le = c.base + c.items.size(), n_lay = le - lb;
         int k2 = 0, il2 = 0;
         if (flow_next(c, k, L0.il, k2, il2)) flow_spec(c, k2, il2, fl_rows(c, k2, il2));
@@ -5346,6 +5486,16 @@ struct Model::Impl {
             v_done = v_to;
         }
         if (!run_vram(d, c, L0, L0, vx, b.data(), v_done, L0.pv_n, T, err)) return false;
+        if (have_cpu) {
+            if (cpu_compute) cpu_compute();   // (after this layer's reads are out; the GPU streams the rest meanwhile)
+            const int nu = (int) cpu_utok.size();
+            for (int ui = 0; ui < nu; ++ui) c.cpu_tok_pin[ui] = cpu_utok[(size_t) ui];
+            CK(cudaMemcpyAsync(c.cpu_y_dev, c.cpu_y_pin, (size_t) nu * (size_t) D * sizeof(float),
+                               cudaMemcpyHostToDevice, s));
+            CK(cudaMemcpyAsync(c.cpu_tok_dev, c.cpu_tok_pin, (size_t) nu * sizeof(int), cudaMemcpyHostToDevice, s));
+            moe_add_rows(c.acc, c.cpu_y_dev, c.cpu_tok_dev, nu, D, s);
+            c.cpu_n += (int) cpu_ents.size();
+        }
         while (c.base < c.n_comp && c.items.size() > 4096) {   // (done with: read, copied and used)
             c.items.pop_front();
             ++c.base;
@@ -12461,12 +12611,25 @@ struct Model::Impl {
         hc_pre_norm(c.h, c.a_pre, l.ffn_norm, D, H, T, g.eps, c.x, s);
         x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
         gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);   // (F32 x: the token path's bits)
-        for (int r0 = 0; r0 < T; r0 += kVlRows) {   // (route()'s image bits cover kVlRows rows a call)
-            const int nr = std::min(kVlRows, T - r0);
-            VlBits vb;
-            const bool vl = l.gate_bias_vl != nullptr && vl_bits(p0 + r0, nr, vb);
-            route(c.glog + (size_t) r0 * 1024, l.gate_bias, l.n_exp, l.k_exp, nr, g.route_scale,
-                  c.ridx + (size_t) r0 * kPicks, c.rw + (size_t) r0 * kPicks, s, l.gate_bias_vl, vl ? &vb : nullptr);
+        static const int prompt_group_tokens = [] {
+            const char* v = std::getenv("DS4_PROMPT_GROUP_TOKENS");
+            return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+        }();
+        static const int prompt_group_mode = [] {
+            const char* v = std::getenv("DS4_PROMPT_GROUP_MODE");
+            return v != nullptr ? std::atoi(v) : 0;
+        }();
+        if (c.flow && prompt_group_tokens > 1 && !l.mtp && T > 1) {
+            route_group(c.glog, l.gate_bias, l.n_exp, l.k_exp, T, prompt_group_tokens, prompt_group_mode, g.route_scale,
+                        c.ridx, c.rw, s);
+        } else {
+            for (int r0 = 0; r0 < T; r0 += kVlRows) {   // (route()'s image bits cover kVlRows rows a call)
+                const int nr = std::min(kVlRows, T - r0);
+                VlBits vb;
+                const bool vl = l.gate_bias_vl != nullptr && vl_bits(p0 + r0, nr, vb);
+                route(c.glog + (size_t) r0 * 1024, l.gate_bias, l.n_exp, l.k_exp, nr, g.route_scale,
+                      c.ridx + (size_t) r0 * kPicks, c.rw + (size_t) r0 * kPicks, s, l.gate_bias_vl, vl ? &vb : nullptr);
+            }
         }
         const int n_vs = L0.pv_n + (int) L0.host_list.size();
         CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (this member's)
